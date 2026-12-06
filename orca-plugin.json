@@ -1,0 +1,134 @@
+{
+  "manifestVersion": 2,
+  "id": "review-board",
+  "name": "对话审查看板",
+  "version": "0.1.0",
+  "description": "把助手已回复的对话留在「待我审查」中间态，直到你回复或手动确认完成；支持按工作区筛选、快捷回复与底栏提醒，已完成模块默认隐藏。",
+  "license": "MIT",
+  "repository": "https://github.com/ahang008/orca-review-board",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "review-board",
+        "title": "审查看板",
+        "icon": "bell",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "commands": [
+      {
+        "id": "toggle-sidebar",
+        "title": "对话审查看板：打开或收起右侧栏",
+        "action": "sidebar.right.toggle"
+      },
+      {
+        "id": "refresh",
+        "title": "对话审查看板：立即刷新"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "toggle-sidebar",
+        "key": "Mod+Alt+R"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "review-badge",
+        "text": "审查看板",
+        "icon": "bell",
+        "tone": "neutral",
+        "tooltip": "点击打开或收起对话审查看板",
+        "command": "toggle-sidebar"
+      }
+    ],
+    "settings": [
+      {
+        "key": "workspaceScope",
+        "title": "默认工作区范围",
+        "description": "看板打开时默认查看全部工作区，还是只跟随当前所在的工作区。",
+        "type": "string",
+        "default": "all",
+        "enum": [
+          "all",
+          "focused"
+        ],
+        "enumLabels": [
+          "全部工作区",
+          "仅当前工作区"
+        ]
+      },
+      {
+        "key": "showCompleted",
+        "title": "显示「已完成」模块",
+        "description": "默认隐藏已完成对话，只保留「待我审查」和「进行中」；开启后会在面板底部展示可折叠的已完成列表。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "showLastReply",
+        "title": "显示助手最后回复摘要",
+        "description": "在「待我审查」卡片中直接展示助手最后一条回复的前几行，方便快速审查。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyOnReviewReady",
+        "title": "进入待审查时桌面提醒",
+        "description": "当有对话回复完毕并自动进入「待我审查」时，弹出系统桌面通知。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "seedExistingDoneOnFirstRun",
+        "title": "首次启用时将历史静默对话归为已完成",
+        "description": "避免首次打开看板时被大量历史旧对话刷屏；之后只要这些对话有新回复，仍会自动进入「待我审查」。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "hiddenWorkspaces",
+        "title": "忽略的工作区名称",
+        "description": "不想在审查看板里跟踪的工作区名称，多个名称用英文逗号或中文逗号隔开（例如：归档项目, 临时草稿）。",
+        "type": "string",
+        "default": "",
+        "placeholder": "例如：归档项目, 临时草稿"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}
