@@ -755,9 +755,15 @@ export function parseInterAgentPrompt(prompt: string): ParsedInterAgentPrompt | 
   }
 }
 
+const LEGACY_OR_STATUS_PREAMBLE =
+  /^You are working inside Orca, a multi-agent IDE\.[ \t\r\n]+Your task ID is:[ \t]*task_[a-z0-9][a-z0-9_-]*(?=[ \t]*(?:\r?\n|$)|[ \t]+=== TASK ===(?:[ \t\r\n]|$))/i
+const WORKER_PREAMBLE_WITH_COORDINATOR =
+  /^You are working inside Orca, a multi-agent IDE\.[ \t]+You are a dispatched worker\.[ \t]*\r?\n(?:Your coordinator receives mail you send with no recipient\.|Your coordinator's Orca session ID is:[ \t]+[^ \t\r\n]+|You are coordinated from [^\r\n]+?\. Your coordinator's address here is:[ \t]+[^ \t\r\n]+)[ \t]*\r?\nYour task ID is:[ \t]+task_[a-z0-9][a-z0-9_-]*(?=[ \t]*(?:\r?\n|$))/i
+
 /** Detects Orca's official supervised worker launch preamble (survives Orca restarts after parentPaneKey clears). */
 export function isOrcaWorkerPreamble(prompt: string): boolean {
-  return /^You are working inside Orca, a multi-agent IDE\.\s*Your task ID is:\s*task_/i.test((prompt || '').trimStart())
+  const text = (prompt || '').trimStart()
+  return LEGACY_OR_STATUS_PREAMBLE.test(text) || WORKER_PREAMBLE_WITH_COORDINATOR.test(text)
 }
 
 /**

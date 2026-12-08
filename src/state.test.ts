@@ -6,6 +6,7 @@ import {
   findChatElementInTree,
   findChatElementsInTree,
   formatSessionRef,
+  isOrcaWorkerPreamble,
   parseDelegatedLaunchPrompt,
   parseInterAgentPrompt,
   shouldFallbackToNextClickCandidate,
@@ -1583,5 +1584,240 @@ describe('review state machine', () => {
     assert.equal(swParsed?.fromStructWorkerHandle, 'structworker_80000001-aaaa-4aaa-8aaa-000000000003')
     const dispParsed = parseInterAgentPrompt('──── From: DISPATCH (dispatch:ctx_sub_latest) (handoff) ──── hi')
     assert.equal(dispParsed?.fromDispatchHandle, 'dispatch:ctx_sub_latest')
+  })
+
+  test('isOrcaWorkerPreamble matches legacy, compacted status previews, and Orca 1.4.297 multi-line coordinator headers while rejecting quotes and malformed prompts', () => {
+    const validCases = [
+      // Legacy / compacted single-line with and without === TASK ===
+      'You are working inside Orca, a multi-agent IDE. Your task ID is: task_sample01 === TASK ===',
+      'You are working inside Orca, a multi-agent IDE. Your task ID is: task_sample01 === TASK === Fix crash',
+      'You are working inside Orca, a multi-agent IDE. Your task ID is: task_1',
+      'You are working inside Orca, a multi-agent IDE. Your task ID is: task_leaf_01',
+      // Legacy multi-line without coordinator sentence
+      'You are working inside Orca, a multi-agent IDE.\nYour task ID is: task_legacy_02\n\n=== TASK ===\nInspect logs',
+      // Orca 1.4.297 3-line terminal worker header (LF)
+      [
+        'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.',
+        'Your coordinator receives mail you send with no recipient.',
+        'Your task ID is: task_ae34c737c37f',
+        '',
+        'The coordinator cannot see this terminal.'
+      ].join('\n'),
+      // Orca 1.4.297 session-ID coordinator header (CRLF)
+      [
+        'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.',
+        "Your coordinator's Orca session ID is: sess_coord_01",
+        'Your task ID is: task_9f8e7d6c',
+        '',
+        '=== TASK ===',
+        'Review PR'
+      ].join('\r\n'),
+      // Orca 1.4.297 cross-environment coordinator address header
+      [
+        'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.',
+        "You are coordinated from mac-studio. Your coordinator's address here is: env:mac-studio/term_123",
+        'Your task ID is: task_remote-01'
+      ].join('\n'),
+      // Leading whitespace before compacted preview
+      '   \n\tYou are working inside Orca, a multi-agent IDE. Your task ID is: task_ws01 === TASK === summary'
+    ]
+    for (const prompt of validCases) {
+      assert.equal(isOrcaWorkerPreamble(prompt), true, `Expected valid preamble: ${JSON.stringify(prompt)}`)
+    }
+
+    const invalidCases = [
+      '',
+      '   \n  ',
+      // Normal human question quoting a real 3-line preamble
+      [
+        '请帮我看看下面这段 worker preamble 为什么没被识别：',
+        'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.',
+        'Your coordinator receives mail you send with no recipient.',
+        'Your task ID is: task_ae34c737c37f'
+      ].join('\n'),
+      // Markdown blockquote & fenced code block
+      '> You are working inside Orca, a multi-agent IDE. Your task ID is: task_1234',
+      '```\nYou are working inside Orca, a multi-agent IDE. Your task ID is: task_1234\n```',
+      // Generic opening sentence only
+      'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.',
+      // Unrecognized coordinator line between opening and task ID
+      [
+        'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.',
+        'This is not an official coordinator line.',
+        'Your task ID is: task_1234'
+      ].join('\n'),
+      // Missing ID suffix after task_
+      'You are working inside Orca, a multi-agent IDE. Your task ID is: task_',
+      // Trailing punctuation or malformed separator
+      'You are working inside Orca, a multi-agent IDE. Your task ID is: task_abc123.',
+      'You are working inside Orca, a multi-agent IDE. Your task ID is: task_abc123, check this',
+      'You are working inside Orca, a multi-agent IDE. Your task ID is: task_abc123=== TASK ===',
+      'You are working inside Orca, a multi-agent IDE. Your task ID is: task_abc123 unexpected tail',
+      // Task ID appearing only in normal message body
+      '帮我检查一下 task_ae34c737c37f 的执行结果'
+    ]
+    for (const prompt of invalidCases) {
+      assert.equal(isOrcaWorkerPreamble(prompt), false, `Expected non-preamble: ${JSON.stringify(prompt)}`)
+    }
+  })
+
+  test('1.4.297 multi-line worker preamble routes completed turns upstream without parentPaneKey/inbox while human quotes stay in Review and manual reopen/follow-up keep priority', () => {
+    const workerId = '91000001-1111-4111-8111-000000000001'
+    const humanQuoteId = '91000001-1111-4111-8111-000000000002'
+    const now = 20_000_000
+
+    const multiLinePreamble = [
+      'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.',
+      'Your coordinator receives mail you send with no recipient.',
+      'Your task ID is: task_ae34c737c37f',
+      '',
+      '=== TASK ===',
+      'Implement compatibility fix'
+    ].join('\n')
+
+    const quotedByHuman = [
+      '为什么这段文本会触发归属判断？',
+      multiLinePreamble
+    ].join('\n')
+
+    const rawSessions: LiveSession[] = [
+      session({
+        id: workerId,
+        rawState: 'done',
+        paneKey: 'p-multiline-worker',
+        title: '多行 preamble 子代理',
+        lastAssistantMessage: '已完成兼容修复并回报协调者。',
+        updatedAt: now
+      }),
+      session({
+        id: humanQuoteId,
+        rawState: 'done',
+        paneKey: 'p-human-quote',
+        title: '用户引用 preamble 提问',
+        lastAssistantMessage: '这是引用文本，已按普通提问回答。',
+        updatedAt: now
+      })
+    ]
+
+    const enriched = applyWorktreeHierarchy(
+      rawSessions,
+      [
+        {
+          agents: [
+            {
+              orcaSessionId: workerId,
+              paneKey: 'p-multiline-worker',
+              parentPaneKey: null,
+              state: 'done',
+              stateStartedAt: now,
+              prompt: multiLinePreamble
+            },
+            {
+              orcaSessionId: humanQuoteId,
+              paneKey: 'p-human-quote',
+              parentPaneKey: null,
+              state: 'done',
+              stateStartedAt: now,
+              prompt: quotedByHuman
+            }
+          ]
+        }
+      ],
+      []
+    )
+
+    const workerSess = enriched.find((s) => s.id === workerId)!
+    const humanSess = enriched.find((s) => s.id === humanQuoteId)!
+    assert.equal(workerSess.isDispatchedWorkerPrompt, true)
+    assert.equal(Boolean(humanSess.isDispatchedWorkerPrompt), false)
+
+    const firstPass = reconcileSessions(
+      { version: 1, bootstrapped: true, records: {} },
+      enriched,
+      { now, seedExistingDoneOnFirstRun: false }
+    )
+    // Legitimate 1.4.297 multi-line worker preamble is auto-reviewed upstream (done),
+    // while a human prompt quoting the exact same preamble still enters Review.
+    assert.equal(firstPass.store.records[workerId].bucket, 'done')
+    assert.equal(firstPass.store.records[humanQuoteId].bucket, 'review')
+    assert.deepEqual(
+      firstPass.newlyInReview.map((s) => s.id),
+      [humanQuoteId]
+    )
+
+    // Manual reopen on the worker session must still take precedence on subsequent steady polls.
+    const reopenedStore = reopenCardToReview(firstPass.store, workerSess, now + 1000)
+    assert.equal(reopenedStore.records[workerId].bucket, 'review')
+    const afterReopenPoll = reconcileSessions(reopenedStore, enriched, {
+      now: now + 2000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(afterReopenPoll.store.records[workerId].bucket, 'review')
+
+    // A later genuine human follow-up on the same worker session still enters Review after finishing.
+    const followUpWorking = applyWorktreeHierarchy(
+      [
+        {
+          ...rawSessions[0],
+          rawState: 'working',
+          updatedAt: now + 5000
+        }
+      ],
+      [
+        {
+          agents: [
+            {
+              orcaSessionId: workerId,
+              paneKey: 'p-multiline-worker',
+              parentPaneKey: null,
+              state: 'working',
+              stateStartedAt: now + 5000,
+              prompt: '顺便把 README 里的快捷键也核对一下'
+            }
+          ]
+        }
+      ],
+      []
+    )
+    const afterHumanWorking = reconcileSessions(firstPass.store, followUpWorking, {
+      now: now + 5000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(afterHumanWorking.store.records[workerId].bucket, 'working')
+
+    const followUpDone = applyWorktreeHierarchy(
+      [
+        {
+          ...rawSessions[0],
+          rawState: 'done',
+          lastAssistantMessage: 'README 快捷键已核对完毕。',
+          updatedAt: now + 6000
+        }
+      ],
+      [
+        {
+          agents: [
+            {
+              orcaSessionId: workerId,
+              paneKey: 'p-multiline-worker',
+              parentPaneKey: null,
+              state: 'done',
+              stateStartedAt: now + 6000,
+              prompt: '顺便把 README 里的快捷键也核对一下'
+            }
+          ]
+        }
+      ],
+      []
+    )
+    const afterHumanDone = reconcileSessions(afterHumanWorking.store, followUpDone, {
+      now: now + 6000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(afterHumanDone.store.records[workerId].bucket, 'review')
+    assert.deepEqual(
+      afterHumanDone.newlyInReview.map((s) => s.id),
+      [workerId]
+    )
   })
 })
