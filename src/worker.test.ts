@@ -1,4 +1,4 @@
-import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
+import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
 import type { FocusNativeChatOptions, OrcaCliAdapter } from './orcaCli'
 import * as workerModule from './worker'
@@ -211,4 +211,150 @@ test('card.open routes bot sessions directly through native focusBotChat without
   assert.deepEqual(cli.focusedTabs, [])
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
+})
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.fail(`Condition not met within ${timeoutMs}ms`)
+}
+
+test('a host call failing during a background refresh is logged, not left as an unhandled rejection', async () => {
+  // node:test fails this test if the refresh's rejection goes unhandled.
+  workerModule.__setCliAdapterForTests(makeMockCli({ list: [] }))
+  let setAttempted = false
+  const worker = await mountWorker(workerModule, {
+    host: mockHost({
+      results: {
+        'storage.set': () => {
+          setAttempted = true
+          throw hostError('timeout', 'storage.set timed out')
+        }
+      }
+    })
+  })
+  try {
+    await worker.emit('agent.status.changed', { workspaceId: 'w', paneKey: 'p', state: 'done', receivedAt: Date.now() })
+    await waitForCondition(
+      () => setAttempted && worker.logs.some((line) => line.includes('refresh failed: storage.set timed out'))
+    )
+    assert.ok(worker.logs.some((line) => line.includes('refresh failed: storage.set timed out')))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('after a background refresh failure is logged, subsequent refreshes still succeed without stalling the queue', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'sess-recover-1',
+        kind: 'chat',
+        agent: 'codex',
+        rawState: 'working',
+        worktreeId: 'wt-1',
+        workspace: '服务A',
+        repo: 'demo',
+        paneKey: 'pane-1',
+        title: '后台恢复测试',
+        lastAssistantMessage: '',
+        updatedAt: 1000
+      }
+    ]
+  }
+  workerModule.__setCliAdapterForTests(makeMockCli(sessionsRef))
+  let setCalls = 0
+  let storedValue: unknown = null
+  const worker = await mountWorker(workerModule, {
+    host: mockHost({
+      settings: { seedExistingDoneOnFirstRun: false },
+      results: {
+        'storage.get': () => ({ value: storedValue }),
+        'storage.set': (params: { value?: unknown }) => {
+          setCalls += 1
+          if (setCalls === 1) {
+            throw hostError('timeout', 'storage.set timed out')
+          }
+          storedValue = params?.value ?? null
+          return { ok: true }
+        }
+      }
+    })
+  })
+  try {
+    await worker.emit('agent.status.changed', { workspaceId: 'w', paneKey: 'p', state: 'working', receivedAt: Date.now() })
+    await waitForCondition(
+      () => setCalls === 1 && worker.logs.some((line) => line.includes('refresh failed: storage.set timed out'))
+    )
+
+    // Subsequent background refresh must still execute (refreshInFlight & serial queue unlocked).
+    sessionsRef.list[0] = {
+      ...sessionsRef.list[0],
+      rawState: 'done',
+      lastAssistantMessage: '已完成，请审查。',
+      updatedAt: 2000
+    }
+    await worker.emit('agent.status.changed', { workspaceId: 'w', paneKey: 'p', state: 'done', receivedAt: Date.now() })
+    await waitForCondition(() => setCalls === 2)
+
+    const snap = await worker.request('board.get', { refresh: true })
+    assert.equal(setCalls, 3)
+    assert.equal(snap.error, null)
+    assert.equal(snap.counts.review, 1)
+    assert.equal(snap.cards[0]?.id, 'sess-recover-1')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('direct panel RPC requests still propagate host failures back to the caller', async () => {
+  workerModule.__setCliAdapterForTests(makeMockCli({ list: [] }))
+  const worker = await mountWorker(workerModule, {
+    host: mockHost({
+      results: {
+        'storage.set': () => {
+          throw hostError('timeout', 'storage.set timed out')
+        }
+      }
+    })
+  })
+  try {
+    await assert.rejects(
+      () => worker.request('board.get', { refresh: true }),
+      /storage\.set timed out/
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a host call failing during workspace.changed background publish is logged without unhandled rejection', async () => {
+  workerModule.__setCliAdapterForTests(makeMockCli({ list: [] }))
+  let failStorageGet = false
+  const worker = await mountWorker(workerModule, {
+    host: mockHost({
+      results: {
+        'storage.get': () => {
+          if (failStorageGet) {
+            throw hostError('timeout', 'storage.get timed out')
+          }
+          return { value: null }
+        }
+      }
+    })
+  })
+  try {
+    await worker.request('board.get', { refresh: true })
+    failStorageGet = true
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'w2', branch: 'main', displayName: '工作区B', terminals: [] }
+    })
+    await waitForCondition(() => worker.logs.some((line) => line.includes('publish failed: storage.get timed out')))
+    assert.ok(worker.logs.some((line) => line.includes('publish failed: storage.get timed out')))
+  } finally {
+    await worker.deactivate()
+  }
 })
