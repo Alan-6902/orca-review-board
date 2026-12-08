@@ -1,4 +1,4 @@
-// Background worker for local.review-board:
+// Background worker for orca-review-hub:
 // - Persists review states in orca.storage (`storage:own`)
 // - Reconciles live Orca sessions on agent/workspace events and light background polling
 // - Updates the Orca status bar badge and optionally sends desktop notifications
@@ -11,7 +11,13 @@ import type {
   LiveSession,
   WorkspaceScopeSetting
 } from './protocol'
-import { createOrcaCliAdapter, type OrcaCliAdapter } from './orcaCli'
+import {
+  createOrcaCliAdapter,
+  isFallbackAllowedErrorCode,
+  PANEL_ID,
+  type OpenOwnPanelResult,
+  type OrcaCliAdapter
+} from './orcaCli'
 import {
   buildCards,
   isWorkspaceHidden,
@@ -27,6 +33,7 @@ import {
 const STORE_KEY = 'review-store-v1'
 const POLL_INTERVAL_MS = 15_000
 const DEBOUNCE_MS = 400
+export { PANEL_ID }
 
 let injectedAdapter: OrcaCliAdapter | null = null
 let activeStop: (() => void) | null = null
@@ -108,7 +115,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           text: `待审查 ${counts.review}${suffix}`,
           icon: 'bell',
           tone: 'warning',
-          tooltip: `有 ${counts.review} 条对话等待你审查，点击打开审查看板`,
+          tooltip: `有 ${counts.review} 条对话等待你审查，点击打开审查中心`,
           visible: true
         })
       } else if (counts.working > 0) {
@@ -117,16 +124,16 @@ export default function activate(orca: OrcaWorkerApi): void {
           text: `进行中 ${counts.working}`,
           icon: 'activity',
           tone: 'accent',
-          tooltip: `有 ${counts.working} 条对话正在运行，点击打开审查看板`,
+          tooltip: `有 ${counts.working} 条对话正在运行，点击打开审查中心`,
           visible: true
         })
       } else {
         await orca.host.call('statusBar.update', {
           id: 'review-badge',
-          text: '审查看板',
+          text: '审查中心',
           icon: 'check',
           tone: 'success',
-          tooltip: '当前没有待审查对话，点击打开审查看板',
+          tooltip: '当前没有待审查对话，点击打开审查中心',
           visible: true
         })
       }
@@ -387,6 +394,47 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('card.detail', async ({ id }) => {
     return cli.readLatestReply(id)
+  })
+
+  // Status bar click: open the Review Hub panel itself outside the storage `serial` queue.
+  // Handle both rejected promises and `{ ok: false }` results; only fall back to toggling the right
+  // sidebar on explicitly allowed compatibility errors, never on instance ambiguity, and never swallow
+  // fallback failures.
+  orca.commands.register('open-board', async () => {
+    let opened: OpenOwnPanelResult
+    try {
+      opened = await cli.openOwnPanel(PANEL_ID)
+    } catch (err) {
+      const message = (err as Error)?.message ?? String(err)
+      orca.log(`打开审查中心失败（CLI 异常）：${message}`)
+      throw new Error(`打开审查中心失败：${message}`)
+    }
+
+    if (opened.ok) return
+
+    const reason = opened.error ?? '未知原因'
+    const explicitlyAllowed =
+      opened.fallbackAllowed === true &&
+      (opened.errorCode === undefined || isFallbackAllowedErrorCode(opened.errorCode))
+    const codeOnlyAllowed =
+      opened.fallbackAllowed === undefined &&
+      (isFallbackAllowedErrorCode(opened.errorCode) ||
+        (opened.errorCode === undefined && isFallbackAllowedErrorCode(opened.error)))
+
+    if (explicitlyAllowed || codeOnlyAllowed) {
+      orca.log(`打开审查中心失败，改为开关右侧栏：${reason}`)
+      try {
+        await orca.host.call('commands.run', { action: 'sidebar.right.toggle' })
+        return
+      } catch (fallbackErr) {
+        const fallbackMessage = (fallbackErr as Error)?.message ?? String(fallbackErr)
+        orca.log(`降级开关右侧栏失败：${fallbackMessage}`)
+        throw new Error(`打开审查中心失败（${reason}），降级开关右侧栏亦失败：${fallbackMessage}`)
+      }
+    }
+
+    orca.log(`打开审查中心失败（未降级${opened.errorCode ? `/${opened.errorCode}` : ''}）：${reason}`)
+    throw new Error(`打开审查中心失败：${reason}`)
   })
 
   orca.commands.register('refresh', async () => {

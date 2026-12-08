@@ -408,7 +408,7 @@ export default function Panel() {
     return (
       <Stack gap="md">
         <Row gap="sm" align="center">
-          <Spinner label="加载审查看板" />
+          <Spinner label="加载审查中心" />
           <Text muted>正在同步各工作区对话...</Text>
         </Row>
       </Stack>
@@ -467,13 +467,13 @@ export default function Panel() {
     <Stack gap="md">
       <Row justify="between" align="center" gap="xs">
         <Row gap="xs" align="center" wrap>
-          <Heading level={2}>审查看板</Heading>
+          <Heading level={2}>审查中心</Heading>
           <Badge tone={reviewCards.length > 0 ? 'warning' : 'success'}>待审 {reviewCards.length}</Badge>
           {workingCards.length > 0 ? <Badge tone="accent">进行中 {workingCards.length}</Badge> : null}
         </Row>
         <IconButton
           icon="refresh"
-          label="刷新看板"
+          label="刷新审查中心"
           tooltip="立即重新同步对话状态"
           size="xs"
           variant="ghost"

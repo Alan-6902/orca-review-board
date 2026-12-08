@@ -10,6 +10,41 @@ export interface FocusNativeChatOptions {
   initialDelayMs?: number
 }
 
+export interface OpenOwnPanelResult {
+  ok: boolean
+  pluginKey?: string
+  error?: string
+  errorCode?: string
+  fallbackAllowed?: boolean
+}
+
+export interface StrictOrcaJsonResult<T = unknown> {
+  ok: boolean
+  result?: T
+  error?: string
+  errorCode?: string
+}
+
+export type StrictOrcaJsonRunner = (
+  args: string[],
+  timeoutMs?: number,
+  cwd?: string
+) => Promise<StrictOrcaJsonResult>
+
+export interface ListedPluginSource {
+  kind: string
+  url?: string
+  reference?: string
+}
+
+export interface ListedPluginEntry {
+  pluginKey: string
+  status: string
+  isDev: boolean
+  panels: { id: string }[]
+  source?: ListedPluginSource
+}
+
 export interface OrcaCliAdapter {
   listSessions(): Promise<LiveSession[]>
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
@@ -20,9 +55,32 @@ export interface OrcaCliAdapter {
   ): Promise<{ ok: boolean; via?: 'tab' | 'sidebar'; error?: string }>
   sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }>
   readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }>
+  /** Shows this plugin's own panel on the local Orca host via `orca plugin open --environment local`. */
+  openOwnPanel(panelId: string): Promise<OpenOwnPanelResult>
 }
 
 const ORCA_BUNDLE_ID = 'com.stablyai.orca'
+/** Manifest `id`; installed plugin keys are `<publisher>.<PLUGIN_ID>`. */
+export const PLUGIN_ID = 'orca-review-hub'
+/** Manifest `contributes.panels[0].id`. */
+export const PANEL_ID = 'review-hub'
+/** Canonical GitHub repo slug for verifying git-installed candidates of this fork. */
+export const EXPECTED_REPOSITORY_SLUG = 'alan-6902/orca-review-board'
+const LOCAL_ENVIRONMENT = 'local'
+/** Approved & enabled plugin states that `orca plugin open` accepts. */
+export const OPENABLE_PLUGIN_STATUSES: ReadonlySet<string> = new Set(['running', 'idle'])
+/** Error codes where falling back once to `sidebar.right.toggle` is explicitly allowed. */
+export const FALLBACK_TOGGLE_ERROR_CODES: ReadonlySet<string> = new Set([
+  'no_workspace',
+  'unknown_command',
+  'unsupported_command',
+  'unsupported_host'
+])
+const NON_DEV_SOURCE_KINDS: ReadonlySet<string> = new Set(['git', 'marketplace', 'bundled'])
+
+export function isFallbackAllowedErrorCode(code: string | undefined): boolean {
+  return typeof code === 'string' && FALLBACK_TOGGLE_ERROR_CODES.has(code)
+}
 
 function resolveOrcaExecutable(): string {
   const fromEnv = process.env.ORCA_CLI_COMMAND
@@ -88,6 +146,328 @@ function runOrcaJson(
       }
     )
   })
+}
+
+/** Strip structured-session caller tokens and remote host selectors for strictly local plugin commands. */
+function cleanLocalPluginCliEnv(): Record<string, string | undefined> {
+  const env = cleanCliEnv()
+  delete env.ORCA_ENVIRONMENT
+  delete env.ORCA_PAIRING_CODE
+  return env
+}
+
+function inferKnownCliErrorCode(message: string): string | undefined {
+  if (/\bno_workspace\b/i.test(message)) return 'no_workspace'
+  if (/\bunknown command\b/i.test(message)) return 'unknown_command'
+  return undefined
+}
+
+/**
+ * Narrow strict JSON decoder for `orca plugin list` and `orca plugin open`.
+ * Unlike shared `runOrcaJson`, requires exit code 0, valid JSON object output, and explicit `ok: true`,
+ * while preserving `error.code` for narrow fallback routing.
+ */
+export function parseStrictOrcaJsonOutput(
+  stdout: string,
+  stderr: string,
+  exitError: Error | null
+): StrictOrcaJsonResult {
+  const trimmedOut = (stdout || '').trim()
+  const trimmedErr = (stderr || '').trim()
+
+  if (!trimmedOut) {
+    const fallbackMessage = trimmedErr || exitError?.message || 'Orca CLI 未返回 JSON 结果'
+    if (exitError) {
+      return {
+        ok: false,
+        errorCode: inferKnownCliErrorCode(fallbackMessage) ?? 'cli_exit_error',
+        error: fallbackMessage
+      }
+    }
+    return {
+      ok: false,
+      errorCode: 'invalid_json',
+      error: 'Orca CLI 未返回 JSON 结果'
+    }
+  }
+
+  let parsedRaw: unknown
+  try {
+    parsedRaw = JSON.parse(trimmedOut)
+  } catch {
+    const combined = [trimmedErr, trimmedOut, exitError?.message ?? ''].filter(Boolean).join(' ')
+    return {
+      ok: false,
+      errorCode: exitError ? (inferKnownCliErrorCode(combined) ?? 'invalid_json') : 'invalid_json',
+      error: trimmedErr || exitError?.message || 'Orca CLI 返回的不是合法 JSON'
+    }
+  }
+
+  if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+    return {
+      ok: false,
+      errorCode: 'invalid_json',
+      error: 'Orca CLI 返回的 JSON 根元素必须是对象'
+    }
+  }
+
+  const parsed = parsedRaw as {
+    ok?: unknown
+    result?: unknown
+    error?: { code?: unknown; message?: unknown } | null
+  }
+
+  if (parsed.ok === false) {
+    const rawCode = typeof parsed.error?.code === 'string' ? parsed.error.code.trim() : ''
+    const message =
+      (typeof parsed.error?.message === 'string' && parsed.error.message.trim()) ||
+      trimmedErr ||
+      exitError?.message ||
+      'Orca 命令执行失败'
+    return {
+      ok: false,
+      errorCode: rawCode || inferKnownCliErrorCode(message) || 'cli_error',
+      error: message
+    }
+  }
+
+  if (parsed.ok !== true) {
+    return {
+      ok: false,
+      errorCode: 'invalid_response',
+      error: 'Orca CLI 返回缺少有效的 ok: true 标记'
+    }
+  }
+
+  if (exitError) {
+    return {
+      ok: false,
+      errorCode: 'cli_exit_error',
+      error: trimmedErr || exitError.message || 'Orca 命令返回非零退出码'
+    }
+  }
+
+  return { ok: true, result: parsed.result }
+}
+
+function runOrcaStrictJson(
+  args: string[],
+  timeoutMs = 15000,
+  cwd?: string
+): Promise<StrictOrcaJsonResult> {
+  const exe = resolveOrcaExecutable()
+  return new Promise((resolve) => {
+    execFile(
+      exe,
+      args,
+      { cwd: cwd ?? tmpdir(), timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, env: cleanLocalPluginCliEnv() },
+      (err, stdout, stderr) => {
+        resolve(parseStrictOrcaJsonOutput(stdout, stderr, err))
+      }
+    )
+  })
+}
+
+export function normalizeGitHubRepoSlug(raw: string): string | null {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return null
+  const httpsMatch = trimmed.match(/^https?:\/\/github\.com\/([^/\s]+)\/([^/\s?#]+?)(?:\.git)?\/?$/i)
+  if (httpsMatch) return `${httpsMatch[1]}/${httpsMatch[2]}`.toLowerCase()
+  const sshMatch = trimmed.match(/^(?:ssh:\/\/)?git@github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i)
+  if (sshMatch) return `${sshMatch[1]}/${sshMatch[2]}`.toLowerCase()
+  const hostMatch = trimmed.match(/^github\.com\/([^/\s]+)\/([^/\s?#]+?)(?:\.git)?\/?$/i)
+  if (hostMatch) return `${hostMatch[1]}/${hostMatch[2]}`.toLowerCase()
+  const slugMatch = trimmed.match(/^([a-z0-9_.-]+)\/([a-z0-9_.-]+?)(?:\.git)?$/i)
+  if (slugMatch) return `${slugMatch[1]}/${slugMatch[2]}`.toLowerCase()
+  return null
+}
+
+export function decodePluginListResult(
+  result: unknown
+): { ok: true; plugins: ListedPluginEntry[] } | { ok: false; errorCode: string; error: string } {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) {
+    return { ok: false, errorCode: 'invalid_response', error: '插件列表格式无效（缺少结果对象）' }
+  }
+  const rawPlugins = (result as { plugins?: unknown }).plugins
+  if (!Array.isArray(rawPlugins)) {
+    return { ok: false, errorCode: 'invalid_response', error: '插件列表格式无效（缺少 plugins 数组）' }
+  }
+
+  const plugins: ListedPluginEntry[] = []
+  for (const item of rawPlugins) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { ok: false, errorCode: 'invalid_response', error: '插件列表项格式无效' }
+    }
+    const rec = item as Record<string, unknown>
+    const pluginKey = typeof rec.pluginKey === 'string' ? rec.pluginKey.trim() : ''
+    const status = typeof rec.status === 'string' ? rec.status.trim() : ''
+    if (!pluginKey || /\s/.test(pluginKey) || !status) {
+      return { ok: false, errorCode: 'invalid_response', error: '插件列表项缺少合法的 pluginKey 或 status' }
+    }
+    if (rec.isDev !== undefined && typeof rec.isDev !== 'boolean') {
+      return { ok: false, errorCode: 'invalid_response', error: '插件列表项的 isDev 字段类型无效' }
+    }
+    if (!Array.isArray(rec.panels)) {
+      return { ok: false, errorCode: 'invalid_response', error: `插件 ${pluginKey} 的 panels 字段必须是数组` }
+    }
+    const panels: { id: string }[] = []
+    for (const panel of rec.panels) {
+      if (!panel || typeof panel !== 'object' || Array.isArray(panel)) {
+        return { ok: false, errorCode: 'invalid_response', error: `插件 ${pluginKey} 的 panel 条目格式无效` }
+      }
+      const panelId = typeof (panel as { id?: unknown }).id === 'string' ? ((panel as { id: string }).id).trim() : ''
+      if (!panelId) {
+        return { ok: false, errorCode: 'invalid_response', error: `插件 ${pluginKey} 的 panel 条目缺少 id` }
+      }
+      panels.push({ id: panelId })
+    }
+
+    let source: ListedPluginSource | undefined
+    if (rec.source !== undefined && rec.source !== null) {
+      if (typeof rec.source !== 'object' || Array.isArray(rec.source)) {
+        return { ok: false, errorCode: 'invalid_response', error: `插件 ${pluginKey} 的 source 字段格式无效` }
+      }
+      const rawSource = rec.source as Record<string, unknown>
+      const kind = typeof rawSource.kind === 'string' ? rawSource.kind.trim() : ''
+      if (!kind) {
+        return { ok: false, errorCode: 'invalid_response', error: `插件 ${pluginKey} 的 source.kind 缺失` }
+      }
+      if (rawSource.url !== undefined && rawSource.url !== null && typeof rawSource.url !== 'string') {
+        return { ok: false, errorCode: 'invalid_response', error: `插件 ${pluginKey} 的 source.url 类型无效` }
+      }
+      if (rawSource.reference !== undefined && rawSource.reference !== null && typeof rawSource.reference !== 'string') {
+        return { ok: false, errorCode: 'invalid_response', error: `插件 ${pluginKey} 的 source.reference 类型无效` }
+      }
+      source = {
+        kind,
+        url: typeof rawSource.url === 'string' ? rawSource.url : undefined,
+        reference: typeof rawSource.reference === 'string' ? rawSource.reference : undefined
+      }
+    }
+
+    plugins.push({
+      pluginKey,
+      status,
+      isDev: rec.isDev === true,
+      panels,
+      source
+    })
+  }
+
+  return { ok: true, plugins }
+}
+
+function isTrustedOwnPluginSource(entry: ListedPluginEntry, expectedRepoSlug: string): boolean {
+  const normalizedExpected = normalizeGitHubRepoSlug(expectedRepoSlug) ?? expectedRepoSlug.toLowerCase()
+  if (entry.isDev) {
+    if (!entry.source) return true
+    return !NON_DEV_SOURCE_KINDS.has(entry.source.kind)
+  }
+  if (!entry.source) {
+    return true
+  }
+  if (entry.source.kind !== 'git') {
+    return false
+  }
+  const slugs = [entry.source.url, entry.source.reference]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => normalizeGitHubRepoSlug(v))
+  if (slugs.length === 0) return false
+  if (slugs.some((slug) => slug !== null && slug !== normalizedExpected)) return false
+  return slugs.some((slug) => slug === normalizedExpected)
+}
+
+export function selectOwnPluginKey(
+  result: unknown,
+  options: {
+    pluginId?: string
+    panelId: string
+    expectedRepoSlug?: string
+    explicitPluginKey?: string
+  }
+): { ok: true; pluginKey: string } | { ok: false; errorCode: string; error: string } {
+  const decoded = decodePluginListResult(result)
+  if (!decoded.ok) return decoded
+
+  const pluginId = options.pluginId ?? PLUGIN_ID
+  const expectedRepoSlug = options.expectedRepoSlug ?? EXPECTED_REPOSITORY_SLUG
+  const suffix = `.${pluginId}`
+
+  const idAndPanelMatched = decoded.plugins.filter((plugin) => {
+    const keyMatches = options.explicitPluginKey
+      ? plugin.pluginKey === options.explicitPluginKey
+      : plugin.pluginKey.endsWith(suffix) && plugin.pluginKey.length > suffix.length
+    return keyMatches && plugin.panels.some((panel) => panel.id === options.panelId)
+  })
+
+  const openable = idAndPanelMatched.filter((plugin) => OPENABLE_PLUGIN_STATUSES.has(plugin.status))
+  const trusted = openable.filter((plugin) => isTrustedOwnPluginSource(plugin, expectedRepoSlug))
+
+  if (trusted.length === 0) {
+    if (idAndPanelMatched.length > 0 && openable.length === 0) {
+      const states = idAndPanelMatched.map((p) => `${p.pluginKey}(${p.status})`).sort().join(', ')
+      return {
+        ok: false,
+        errorCode: 'plugin_not_found',
+        error: `对话审查中心当前状态不可打开：${states}`
+      }
+    }
+    return {
+      ok: false,
+      errorCode: 'plugin_not_found',
+      error: '在本机插件列表中未找到可用的对话审查中心实例'
+    }
+  }
+
+  if (trusted.length > 1) {
+    const keys = trusted.map((p) => p.pluginKey).sort().join(', ')
+    return {
+      ok: false,
+      errorCode: 'ambiguous_plugin',
+      error: `在本机插件列表中检测到多个对话审查中心候选实例（${keys}），无法唯一确认当前实例`
+    }
+  }
+
+  return { ok: true, pluginKey: trusted[0].pluginKey }
+}
+
+export function validatePluginOpenResult(
+  result: unknown,
+  expectedPluginKey: string,
+  expectedPanelId: string
+): { ok: true } | { ok: false; errorCode: string; error: string } {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) {
+    return {
+      ok: false,
+      errorCode: 'invalid_response',
+      error: 'orca plugin open 返回结果结构无效'
+    }
+  }
+  const rec = result as Record<string, unknown>
+  if (typeof rec.opened === 'boolean' && !rec.opened) {
+    return {
+      ok: false,
+      errorCode: 'open_failed',
+      error: 'orca plugin open 报告面板未打开'
+    }
+  }
+  if (typeof rec.pluginKey === 'string' && rec.pluginKey !== expectedPluginKey) {
+    return {
+      ok: false,
+      errorCode: 'invalid_response',
+      error: `orca plugin open 返回的插件标识不匹配（期望 ${expectedPluginKey}，实际 ${rec.pluginKey}）`
+    }
+  }
+  const returnedPanel =
+    typeof rec.panelId === 'string' ? rec.panelId : typeof rec.panel === 'string' ? rec.panel : undefined
+  if (returnedPanel !== undefined && returnedPanel !== expectedPanelId) {
+    return {
+      ok: false,
+      errorCode: 'invalid_response',
+      error: `orca plugin open 返回的面板标识不匹配（期望 ${expectedPanelId}，实际 ${returnedPanel}）`
+    }
+  }
+  return { ok: true }
 }
 
 function normalizeState(raw: unknown): RawAgentState {
@@ -1061,7 +1441,8 @@ export function applyWorktreeHierarchy(
 const LAUNCH_PROBE_RECENT_WINDOW_MS = 15 * 60 * 1000
 const MAX_LAUNCH_PROBES_PER_POLL = 4
 
-export function createOrcaCliAdapter(): OrcaCliAdapter {
+export function createOrcaCliAdapter(options?: { runStrictJson?: StrictOrcaJsonRunner }): OrcaCliAdapter {
+  const execStrictJson = options?.runStrictJson ?? runOrcaStrictJson
   const launchPromptCache = new Map<string, { promptKey: string; parsed: ParsedDelegatedLaunchPrompt | null }>()
 
   async function tryClickNativeChat(
@@ -1373,6 +1754,67 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         }
       }
       return { ok: true, text: '暂未读到助手正文回复。' }
+    },
+
+    async openOwnPanel(panelId: string): Promise<OpenOwnPanelResult> {
+      // Re-query the local plugin list on every click (no module-level pluginKey cache) so uninstall/reinstall,
+      // status changes, or duplicate installs never stay pinned to a stale or wrong instance.
+      const listed = await execStrictJson(['plugin', 'list', '--environment', LOCAL_ENVIRONMENT, '--json'])
+      if (!listed.ok) {
+        return {
+          ok: false,
+          errorCode: listed.errorCode ?? 'list_failed',
+          error: listed.error || '读取本机插件列表失败',
+          fallbackAllowed: isFallbackAllowedErrorCode(listed.errorCode)
+        }
+      }
+
+      const selected = selectOwnPluginKey(listed.result, {
+        pluginId: PLUGIN_ID,
+        panelId,
+        expectedRepoSlug: EXPECTED_REPOSITORY_SLUG
+      })
+      if (!selected.ok) {
+        return {
+          ok: false,
+          errorCode: selected.errorCode,
+          error: selected.error,
+          fallbackAllowed: false
+        }
+      }
+
+      const opened = await execStrictJson([
+        'plugin',
+        'open',
+        selected.pluginKey,
+        '--panel',
+        panelId,
+        '--environment',
+        LOCAL_ENVIRONMENT,
+        '--json'
+      ])
+      if (!opened.ok) {
+        return {
+          ok: false,
+          pluginKey: selected.pluginKey,
+          errorCode: opened.errorCode ?? 'open_failed',
+          error: opened.error || '打开对话审查中心面板失败',
+          fallbackAllowed: isFallbackAllowedErrorCode(opened.errorCode)
+        }
+      }
+
+      const validated = validatePluginOpenResult(opened.result, selected.pluginKey, panelId)
+      if (!validated.ok) {
+        return {
+          ok: false,
+          pluginKey: selected.pluginKey,
+          errorCode: validated.errorCode,
+          error: validated.error,
+          fallbackAllowed: false
+        }
+      }
+
+      return { ok: true, pluginKey: selected.pluginKey }
     }
   }
 }

@@ -16,6 +16,7 @@ declare module 'node:child_process' {
 
 declare module 'node:fs' {
   export function existsSync(path: string): boolean
+  export function readFileSync(path: string | URL, encoding: 'utf8'): string
 }
 
 declare module 'node:os' {

@@ -1,11 +1,11 @@
 {
   "manifestVersion": 2,
-  "id": "review-board",
-  "name": "对话审查看板",
+  "id": "orca-review-hub",
+  "name": "对话审查中心",
   "version": "0.1.0",
   "description": "把助手已回复的对话留在「待我审查」中间态，直到你回复或手动确认完成；支持按工作区筛选、快捷回复与底栏提醒，已完成模块默认隐藏。",
   "license": "MIT",
-  "repository": "https://github.com/ahang008/orca-review-board",
+  "repository": "https://github.com/Alan-6902/orca-review-board",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -15,8 +15,8 @@
   "contributes": {
     "panels": [
       {
-        "id": "review-board",
-        "title": "审查看板",
+        "id": "review-hub",
+        "title": "审查中心",
         "icon": "bell",
         "entry": "src/panel.tsx",
         "ui": "components"
@@ -32,36 +32,40 @@
     ],
     "commands": [
       {
+        "id": "open-board",
+        "title": "对话审查中心：打开面板"
+      },
+      {
         "id": "toggle-sidebar",
-        "title": "对话审查看板：打开或收起右侧栏",
+        "title": "对话审查中心：打开或收起右侧栏",
         "action": "sidebar.right.toggle"
       },
       {
         "id": "refresh",
-        "title": "对话审查看板：立即刷新"
+        "title": "对话审查中心：立即刷新"
       }
     ],
     "keybindings": [
       {
         "command": "toggle-sidebar",
-        "key": "Mod+Alt+R"
+        "key": "Mod+Alt+Shift+R"
       }
     ],
     "statusBarItems": [
       {
         "id": "review-badge",
-        "text": "审查看板",
+        "text": "审查中心",
         "icon": "bell",
         "tone": "neutral",
-        "tooltip": "点击打开或收起对话审查看板",
-        "command": "toggle-sidebar"
+        "tooltip": "点击打开对话审查中心",
+        "command": "open-board"
       }
     ],
     "settings": [
       {
         "key": "workspaceScope",
         "title": "默认工作区范围",
-        "description": "看板打开时默认查看全部工作区，还是只跟随当前所在的工作区。",
+        "description": "审查中心打开时默认查看全部工作区，还是只跟随当前所在的工作区。",
         "type": "string",
         "default": "all",
         "enum": [
@@ -97,14 +101,14 @@
       {
         "key": "seedExistingDoneOnFirstRun",
         "title": "首次启用时将历史静默对话归为已完成",
-        "description": "避免首次打开看板时被大量历史旧对话刷屏；之后只要这些对话有新回复，仍会自动进入「待我审查」。",
+        "description": "避免首次打开审查中心时被大量历史旧对话刷屏；之后只要这些对话有新回复，仍会自动进入「待我审查」。",
         "type": "boolean",
         "default": true
       },
       {
         "key": "hiddenWorkspaces",
         "title": "忽略的工作区名称",
-        "description": "不想在审查看板里跟踪的工作区名称，多个名称用英文逗号或中文逗号隔开（例如：归档项目, 临时草稿）。",
+        "description": "不想在审查中心里跟踪的工作区名称，多个名称用英文逗号或中文逗号隔开（例如：归档项目, 临时草稿）。",
         "type": "string",
         "default": "",
         "placeholder": "例如：归档项目, 临时草稿"

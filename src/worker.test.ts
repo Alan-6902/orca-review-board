@@ -1,25 +1,44 @@
+import { readFileSync } from 'node:fs'
 import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
-import type { FocusNativeChatOptions, OrcaCliAdapter } from './orcaCli'
+import {
+  createOrcaCliAdapter,
+  PANEL_ID,
+  parseStrictOrcaJsonOutput,
+  PLUGIN_ID,
+  selectOwnPluginKey,
+  type FocusNativeChatOptions,
+  type OpenOwnPanelResult,
+  type OrcaCliAdapter,
+  type StrictOrcaJsonRunner
+} from './orcaCli'
 import * as workerModule from './worker'
 
 afterEach(() => {
   workerModule.__setCliAdapterForTests(null)
 })
 
-function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
+function makeMockCli(
+  sessionsRef: { list: LiveSession[] },
+  openPanelHandler: OpenOwnPanelResult | ((panelId: string) => Promise<OpenOwnPanelResult> | OpenOwnPanelResult) = {
+    ok: true
+  }
+): OrcaCliAdapter & {
   sentReplies: { id: string; text: string }[]
   focused: string[]
   focusedBots: { botName: string; sessionId: string }[]
   focusedTabs: string[]
   focusedTabOptions: (FocusNativeChatOptions | undefined)[]
+  openedPanels: string[]
 } {
   const sentReplies: { id: string; text: string }[] = []
   const focused: string[] = []
   const focusedBots: { botName: string; sessionId: string }[] = []
   const focusedTabs: string[] = []
   const focusedTabOptions: (FocusNativeChatOptions | undefined)[] = []
+  const openedPanels: string[] = []
   return {
+    openedPanels,
     sentReplies,
     focused,
     focusedBots,
@@ -48,6 +67,10 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
     async readLatestReply(id) {
       const hit = sessionsRef.list.find((s) => s.id === id)
       return { ok: true, text: hit?.lastAssistantMessage || '' }
+    },
+    async openOwnPanel(panelId) {
+      openedPanels.push(panelId)
+      return typeof openPanelHandler === 'function' ? openPanelHandler(panelId) : openPanelHandler
     }
   }
 }
@@ -357,4 +380,404 @@ test('a host call failing during workspace.changed background publish is logged 
   } finally {
     await worker.deactivate()
   }
+})
+
+test('manifest contract stays aligned with PLUGIN_ID, PANEL_ID, keybinding and command bindings', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.meta.url), 'utf8')) as {
+    id: string
+    name: string
+    repository: string
+    contributes: {
+      panels: { id: string; title: string }[]
+      commands: { id: string; action?: string }[]
+      keybindings: { command: string; key: string }[]
+      statusBarItems: { id: string; command: string }[]
+    }
+  }
+
+  assert.equal(manifest.id, PLUGIN_ID)
+  assert.equal(manifest.id, 'orca-review-hub')
+  assert.equal(manifest.name, '对话审查中心')
+  assert.equal(manifest.repository, 'https://github.com/Alan-6902/orca-review-board')
+  assert.equal(manifest.contributes.panels[0]?.id, PANEL_ID)
+  assert.equal(manifest.contributes.panels[0]?.id, workerModule.PANEL_ID)
+  assert.equal(manifest.contributes.panels[0]?.title, '审查中心')
+  assert.deepEqual(manifest.contributes.keybindings[0], {
+    command: 'toggle-sidebar',
+    key: 'Mod+Alt+Shift+R'
+  })
+  assert.equal(manifest.contributes.statusBarItems[0]?.id, 'review-badge')
+  assert.equal(manifest.contributes.statusBarItems[0]?.command, 'open-board')
+
+  const commandIds = new Set(manifest.contributes.commands.map((c) => c.id))
+  assert.ok(commandIds.has('open-board'))
+  assert.ok(commandIds.has('toggle-sidebar'))
+  assert.ok(commandIds.has('refresh'))
+  const toggleCmd = manifest.contributes.commands.find((c) => c.id === 'toggle-sidebar')
+  assert.equal(toggleCmd?.action, 'sidebar.right.toggle')
+})
+
+test('status bar command opens the review-hub panel, and falls back to right sidebar on no_workspace', async () => {
+  const cli = makeMockCli({ list: [] })
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({ results: { 'commands.run': { ran: true } } })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    await worker.command('open-board')
+    assert.deepEqual(cli.openedPanels, ['review-hub'])
+    assert.equal(host.callsOf('commands.run').length, 0)
+    assert.equal(worker.refusals.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+
+  const failing = makeMockCli(
+    { list: [] },
+    { ok: false, errorCode: 'no_workspace', error: 'no_workspace', fallbackAllowed: true }
+  )
+  workerModule.__setCliAdapterForTests(failing)
+  const host2 = mockHost({ results: { 'commands.run': { ran: true } } })
+  const worker2 = await mountWorker(workerModule, { host: host2 })
+  try {
+    await worker2.command('open-board')
+    assert.deepEqual(failing.openedPanels, ['review-hub'])
+    assert.deepEqual(host2.callsOf('commands.run'), [{ action: 'sidebar.right.toggle' }])
+    assert.ok(worker2.logs.some((line) => line.includes('改为开关右侧栏')))
+    assert.equal(worker2.refusals.length, 0)
+  } finally {
+    await worker2.deactivate()
+  }
+})
+
+test('open-board never falls back on ambiguous plugin identity, catches CLI rejections, and logs fallback failures', async () => {
+  // 1) Ambiguous plugin identity must fail cleanly without running sidebar.right.toggle.
+  const ambiguousCli = makeMockCli(
+    { list: [] },
+    {
+      ok: false,
+      errorCode: 'ambiguous_plugin',
+      error: '在本机插件列表中检测到多个对话审查中心候选实例',
+      fallbackAllowed: false
+    }
+  )
+  workerModule.__setCliAdapterForTests(ambiguousCli)
+  const host1 = mockHost({ results: { 'commands.run': { ran: true } } })
+  const worker1 = await mountWorker(workerModule, { host: host1 })
+  try {
+    await assert.rejects(() => worker1.command('open-board'), /多个对话审查中心候选实例/)
+    assert.equal(host1.callsOf('commands.run').length, 0)
+    assert.ok(worker1.logs.some((line) => line.includes('ambiguous_plugin')))
+  } finally {
+    await worker1.deactivate()
+  }
+
+  // 2) Adapter rejection (e.g. spawn ENOENT) is caught, logged, and never triggers blind fallback.
+  const rejectingCli = makeMockCli({ list: [] }, async () => {
+    throw new Error('spawn orca ENOENT')
+  })
+  workerModule.__setCliAdapterForTests(rejectingCli)
+  const host2 = mockHost({ results: { 'commands.run': { ran: true } } })
+  const worker2 = await mountWorker(workerModule, { host: host2 })
+  try {
+    await assert.rejects(() => worker2.command('open-board'), /spawn orca ENOENT/)
+    assert.equal(host2.callsOf('commands.run').length, 0)
+    assert.ok(worker2.logs.some((line) => line.includes('CLI 异常') && line.includes('spawn orca ENOENT')))
+  } finally {
+    await worker2.deactivate()
+  }
+
+  // 3) Fallback commands.run failure must be logged and surfaced rather than swallowed as success.
+  const fallbackFailCli = makeMockCli(
+    { list: [] },
+    { ok: false, errorCode: 'no_workspace', error: 'no_workspace', fallbackAllowed: true }
+  )
+  workerModule.__setCliAdapterForTests(fallbackFailCli)
+  const host3 = mockHost({
+    results: {
+      'commands.run': () => {
+        throw hostError('action_failed', 'sidebar toggle failed')
+      }
+    }
+  })
+  const worker3 = await mountWorker(workerModule, { host: host3 })
+  try {
+    await assert.rejects(() => worker3.command('open-board'), /sidebar toggle failed/)
+    assert.equal(host3.callsOf('commands.run').length, 1)
+    assert.ok(worker3.logs.some((line) => line.includes('降级开关右侧栏失败：sidebar toggle failed')))
+  } finally {
+    await worker3.deactivate()
+  }
+})
+
+test('open-board runs outside the storage serial queue', async () => {
+  let releaseStorage!: () => void
+  const storageBlocked = new Promise<void>((resolve) => {
+    releaseStorage = resolve
+  })
+  const cli = makeMockCli({ list: [] })
+  workerModule.__setCliAdapterForTests(cli)
+  const worker = await mountWorker(workerModule, {
+    host: mockHost({
+      results: {
+        'storage.set': async () => {
+          await storageBlocked
+          return { ok: true }
+        }
+      }
+    })
+  })
+  try {
+    const pendingRefresh = worker.request('board.get', { refresh: true })
+    await worker.command('open-board')
+    assert.deepEqual(cli.openedPanels, ['review-hub'])
+    releaseStorage()
+    await pendingRefresh
+  } finally {
+    releaseStorage()
+    await worker.deactivate()
+  }
+})
+
+test('selectOwnPluginKey enforces strict decoding, source verification, openable status, and no ambiguity guessing', () => {
+  const upstreamOld = {
+    pluginKey: 'ahang008.review-board',
+    status: 'running',
+    isDev: false,
+    panels: [{ id: 'review-board' }],
+    source: { kind: 'git', url: 'https://github.com/ahang008/orca-review-board' }
+  }
+  const ownGitRunning = {
+    pluginKey: 'alan-6902.orca-review-hub',
+    status: 'running',
+    isDev: false,
+    panels: [{ id: 'review-hub' }],
+    source: { kind: 'git', url: 'https://github.com/Alan-6902/orca-review-board.git' }
+  }
+  const ownGitIdle = {
+    ...ownGitRunning,
+    status: 'idle'
+  }
+  const ownDevRunning = {
+    pluginKey: 'local.orca-review-hub',
+    status: 'running',
+    isDev: true,
+    panels: [{ id: 'review-hub' }],
+    source: { kind: 'dev', reference: '/Users/dev/orca-review-hub' }
+  }
+  const otherForkSameId = {
+    pluginKey: 'someone.orca-review-hub',
+    status: 'running',
+    isDev: false,
+    panels: [{ id: 'review-hub' }],
+    source: { kind: 'git', url: 'https://github.com/someone/other-fork' }
+  }
+
+  // Order reversal yields identical unique match.
+  assert.deepEqual(
+    selectOwnPluginKey({ plugins: [upstreamOld, ownGitRunning] }, { panelId: PANEL_ID }),
+    { ok: true, pluginKey: 'alan-6902.orca-review-hub' }
+  )
+  assert.deepEqual(
+    selectOwnPluginKey({ plugins: [ownGitRunning, upstreamOld] }, { panelId: PANEL_ID }),
+    { ok: true, pluginKey: 'alan-6902.orca-review-hub' }
+  )
+
+  // Idle status is openable and selected when unique.
+  assert.deepEqual(
+    selectOwnPluginKey({ plugins: [upstreamOld, ownGitIdle] }, { panelId: PANEL_ID }),
+    { ok: true, pluginKey: 'alan-6902.orca-review-hub' }
+  )
+
+  // Upstream legacy *.review-board never matches even if it is the only plugin installed.
+  const onlyOld = selectOwnPluginKey({ plugins: [upstreamOld] }, { panelId: PANEL_ID })
+  assert.equal(onlyOld.ok, false)
+  if (!onlyOld.ok) assert.equal(onlyOld.errorCode, 'plugin_not_found')
+
+  // Unrelated git fork with same id is filtered out by repository verification.
+  assert.deepEqual(
+    selectOwnPluginKey({ plugins: [otherForkSameId, ownGitRunning] }, { panelId: PANEL_ID }),
+    { ok: true, pluginKey: 'alan-6902.orca-review-hub' }
+  )
+
+  // Non-openable statuses (pending/disabled/errored/invalid) are excluded.
+  for (const badStatus of ['pending', 'disabled', 'errored', 'invalid']) {
+    const res = selectOwnPluginKey(
+      { plugins: [{ ...ownGitRunning, status: badStatus }] },
+      { panelId: PANEL_ID }
+    )
+    assert.equal(res.ok, false)
+    if (!res.ok) assert.equal(res.errorCode, 'plugin_not_found')
+  }
+
+  // Two valid candidates (e.g. dev + git install, both running or running+idle) must fail as ambiguous in either order.
+  const amb1 = selectOwnPluginKey({ plugins: [ownGitRunning, ownDevRunning] }, { panelId: PANEL_ID })
+  const amb2 = selectOwnPluginKey({ plugins: [ownDevRunning, ownGitRunning] }, { panelId: PANEL_ID })
+  assert.equal(amb1.ok, false)
+  assert.equal(amb2.ok, false)
+  if (!amb1.ok && !amb2.ok) {
+    assert.equal(amb1.errorCode, 'ambiguous_plugin')
+    assert.equal(amb2.errorCode, 'ambiguous_plugin')
+    assert.equal(amb1.error, amb2.error)
+  }
+
+  // Malformed plugin list payloads fail strictly.
+  const badPayload = selectOwnPluginKey({ plugins: 'not-an-array' }, { panelId: PANEL_ID })
+  assert.equal(badPayload.ok, false)
+  if (!badPayload.ok) assert.equal(badPayload.errorCode, 'invalid_response')
+})
+
+test('parseStrictOrcaJsonOutput rejects invalid JSON, missing ok:true, and non-zero exits while preserving error.code', () => {
+  // Exit 0 with empty or invalid JSON is NOT a success.
+  const emptyOk = parseStrictOrcaJsonOutput('', '', null)
+  assert.equal(emptyOk.ok, false)
+  assert.equal(emptyOk.errorCode, 'invalid_json')
+
+  const garbled = parseStrictOrcaJsonOutput('not json at all', '', null)
+  assert.equal(garbled.ok, false)
+  assert.equal(garbled.errorCode, 'invalid_json')
+
+  // Missing explicit ok: true is rejected.
+  const missingOk = parseStrictOrcaJsonOutput('{"result":{"plugins":[]}}', '', null)
+  assert.equal(missingOk.ok, false)
+  assert.equal(missingOk.errorCode, 'invalid_response')
+
+  // Non-zero exit code is rejected even if JSON claims ok: true.
+  const nonZero = parseStrictOrcaJsonOutput('{"ok":true,"result":{}}', 'failed', new Error('exit 1'))
+  assert.equal(nonZero.ok, false)
+  assert.equal(nonZero.errorCode, 'cli_exit_error')
+
+  // ok: false preserves error.code for fallback routing.
+  const noWs = parseStrictOrcaJsonOutput(
+    '{"ok":false,"error":{"code":"no_workspace","message":"No workspace open"}}',
+    '',
+    new Error('exit 1')
+  )
+  assert.equal(noWs.ok, false)
+  assert.equal(noWs.errorCode, 'no_workspace')
+  assert.equal(noWs.error, 'No workspace open')
+
+  // Valid exit 0 + ok: true succeeds.
+  const good = parseStrictOrcaJsonOutput('{"ok":true,"result":{"plugins":[]}}', '', null)
+  assert.equal(good.ok, true)
+  assert.deepEqual(good.result, { plugins: [] })
+})
+
+test('createOrcaCliAdapter.openOwnPanel fixes --environment local, never caches pluginKey, and validates open result', async () => {
+  const calls: string[][] = []
+  let activeKey = 'alan-6902.orca-review-hub'
+  let openResult: unknown = { opened: true, pluginKey: activeKey, panelId: PANEL_ID }
+  let openShouldFailWith: { errorCode: string; error: string } | null = null
+
+  const runner: StrictOrcaJsonRunner = async (args) => {
+    calls.push(args)
+    if (args[0] === 'plugin' && args[1] === 'list') {
+      return {
+        ok: true,
+        result: {
+          plugins: [
+            {
+              pluginKey: activeKey,
+              status: 'idle',
+              isDev: activeKey.startsWith('local.'),
+              panels: [{ id: PANEL_ID }],
+              source: activeKey.startsWith('local.')
+                ? { kind: 'dev', reference: '/local/dev' }
+                : { kind: 'git', url: 'https://github.com/Alan-6902/orca-review-board' }
+            }
+          ]
+        }
+      }
+    }
+    if (args[0] === 'plugin' && args[1] === 'open') {
+      if (openShouldFailWith) {
+        return { ok: false, errorCode: openShouldFailWith.errorCode, error: openShouldFailWith.error }
+      }
+      return { ok: true, result: openResult }
+    }
+    return { ok: false, errorCode: 'unexpected', error: 'unexpected args' }
+  }
+
+  const adapter = createOrcaCliAdapter({ runStrictJson: runner })
+
+  // First click resolves git install and pins --environment local on both commands.
+  const first = await adapter.openOwnPanel(PANEL_ID)
+  assert.deepEqual(first, { ok: true, pluginKey: 'alan-6902.orca-review-hub' })
+  assert.deepEqual(calls[0], ['plugin', 'list', '--environment', 'local', '--json'])
+  assert.deepEqual(calls[1], [
+    'plugin',
+    'open',
+    'alan-6902.orca-review-hub',
+    '--panel',
+    'review-hub',
+    '--environment',
+    'local',
+    '--json'
+  ])
+
+  // Second click re-queries plugin list instead of using a stale cached key.
+  activeKey = 'local.orca-review-hub'
+  openResult = { opened: true, pluginKey: activeKey, panelId: PANEL_ID }
+  const second = await adapter.openOwnPanel(PANEL_ID)
+  assert.deepEqual(second, { ok: true, pluginKey: 'local.orca-review-hub' })
+  assert.equal(calls.length, 4)
+  assert.deepEqual(calls[2], ['plugin', 'list', '--environment', 'local', '--json'])
+  assert.deepEqual(calls[3], [
+    'plugin',
+    'open',
+    'local.orca-review-hub',
+    '--panel',
+    'review-hub',
+    '--environment',
+    'local',
+    '--json'
+  ])
+
+  // Invalid open response structure (e.g. null result) is rejected without fallback.
+  openResult = null
+  const badOpen = await adapter.openOwnPanel(PANEL_ID)
+  assert.equal(badOpen.ok, false)
+  assert.equal(badOpen.errorCode, 'invalid_response')
+  assert.equal(badOpen.fallbackAllowed, false)
+
+  // no_workspace from plugin open propagates errorCode and allows fallback.
+  openShouldFailWith = { errorCode: 'no_workspace', error: 'No workspace open' }
+  const noWs = await adapter.openOwnPanel(PANEL_ID)
+  assert.equal(noWs.ok, false)
+  assert.equal(noWs.errorCode, 'no_workspace')
+  assert.equal(noWs.fallbackAllowed, true)
+
+  // Ambiguous candidates in plugin list stop before calling plugin open and forbid fallback.
+  const ambCalls: string[][] = []
+  const ambAdapter = createOrcaCliAdapter({
+    runStrictJson: async (args) => {
+      ambCalls.push(args)
+      return {
+        ok: true,
+        result: {
+          plugins: [
+            {
+              pluginKey: 'alan-6902.orca-review-hub',
+              status: 'running',
+              isDev: false,
+              panels: [{ id: PANEL_ID }],
+              source: { kind: 'git', url: 'https://github.com/Alan-6902/orca-review-board' }
+            },
+            {
+              pluginKey: 'local.orca-review-hub',
+              status: 'running',
+              isDev: true,
+              panels: [{ id: PANEL_ID }],
+              source: { kind: 'dev', reference: '/local/dev' }
+            }
+          ]
+        }
+      }
+    }
+  })
+  const ambRes = await ambAdapter.openOwnPanel(PANEL_ID)
+  assert.equal(ambRes.ok, false)
+  assert.equal(ambRes.errorCode, 'ambiguous_plugin')
+  assert.equal(ambRes.fallbackAllowed, false)
+  assert.equal(ambCalls.length, 1)
+  assert.deepEqual(ambCalls[0], ['plugin', 'list', '--environment', 'local', '--json'])
 })
